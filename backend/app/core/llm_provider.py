@@ -123,3 +123,69 @@ def generate_text(prompt: str) -> tuple[str, float]:
         status_code=500,
         detail=f"Unsupported LLM_PROVIDER '{LLM_PROVIDER}'. Expected 'groq' or 'ollama'.",
     )
+
+
+def _stream_with_groq(prompt: str):
+    if not LLM_API_KEY:
+        raise HTTPException(status_code=500, detail="GROQ_API_KEY is not configured.")
+    response = requests.post(
+        f"{LLM_BASE_URL.rstrip('/')}/chat/completions",
+        headers={"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"},
+        json={"model": LLM_MODEL, "messages": [{"role": "user", "content": prompt}], "stream": True},
+        stream=True,
+        timeout=LLM_TIMEOUT_SECONDS,
+    )
+    if response.status_code != 200:
+        raise _http_error(response, f"Groq returned status {response.status_code}")
+    for line in response.iter_lines():
+        if not line:
+            continue
+        line_str = line.decode("utf-8") if isinstance(line, bytes) else line
+        if not line_str.startswith("data: "):
+            continue
+        data = line_str[6:]
+        if data.strip() == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data)
+            token = (chunk["choices"][0]["delta"].get("content") or "")
+            if token:
+                yield token
+        except (json.JSONDecodeError, KeyError, IndexError):
+            continue
+
+
+def _stream_with_ollama(prompt: str):
+    response = requests.post(
+        f"{LLM_BASE_URL.rstrip('/')}/api/generate",
+        json={"model": LLM_MODEL, "prompt": prompt, "stream": True},
+        stream=True,
+        timeout=LLM_TIMEOUT_SECONDS,
+    )
+    if response.status_code != 200:
+        raise _http_error(response, f"Ollama returned status {response.status_code}")
+    for line in response.iter_lines():
+        if not line:
+            continue
+        try:
+            chunk = json.loads(line)
+            token = chunk.get("response", "")
+            if token:
+                yield token
+            if chunk.get("done"):
+                break
+        except json.JSONDecodeError:
+            continue
+
+
+def stream_answer(prompt: str):
+    """Yields LLM tokens one at a time for SSE streaming."""
+    if LLM_PROVIDER == "ollama":
+        yield from _stream_with_ollama(prompt)
+    elif LLM_PROVIDER == "groq":
+        yield from _stream_with_groq(prompt)
+    else:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Unsupported LLM_PROVIDER '{LLM_PROVIDER}'.",
+        )
